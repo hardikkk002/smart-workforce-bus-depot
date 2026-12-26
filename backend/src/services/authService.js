@@ -10,7 +10,7 @@ const createToken = (user) => jwt.sign({ sub: user.id, role: user.role }, env.jw
 
 export async function login(identifier, password) {
   if (!identifier || !password) throw new ApiError(400, 'Employee ID or email and password are required.');
-  return transaction(async (connection) => {
+  const result = await transaction(async (connection) => {
     const [rows] = await connection.execute(`SELECT u.id user_id,u.password_hash,u.role,u.is_active,u.failed_login_attempts,u.locked_until,e.id employee_db_id,e.employee_id,e.name,e.email,e.phone,e.designation,e.depot_id FROM users u JOIN employees e ON e.id=u.employee_id WHERE e.email=? OR e.employee_id=? FOR UPDATE`, [identifier, identifier]);
     const user = rows[0];
     if (!user) throw new ApiError(401, 'Invalid credentials.');
@@ -21,12 +21,15 @@ export async function login(identifier, password) {
       const locked = attempts >= 5;
       await connection.execute('UPDATE users SET failed_login_attempts=?, locked_until=? WHERE id=?', [locked ? 0 : attempts, locked ? new Date(Date.now() + 15 * 60 * 1000) : null, user.user_id]);
       await audit(connection, user.user_id, 'LOGIN_FAILURE', 'Invalid password supplied.');
-      throw new ApiError(401, locked ? 'Too many failed attempts. Account locked for 15 minutes.' : 'Invalid credentials.');
+      // Return instead of throwing, so the attempt count and audit entry are committed
+      return { failure: new ApiError(401, locked ? 'Too many failed attempts. Account locked for 15 minutes.' : 'Invalid credentials.') };
     }
     await connection.execute('UPDATE users SET failed_login_attempts=0, locked_until=NULL WHERE id=?', [user.user_id]);
     await audit(connection, user.user_id, 'LOGIN', 'Successful login.');
     const safe = safeUser(user); return { token: createToken({ id: safe.id, role: user.role }), user: safe };
   });
+  if (result.failure) throw result.failure;
+  return result;
 }
 export async function register(input) {
   const { employeeId, name, email, phone, role, password, confirmPassword } = input;
